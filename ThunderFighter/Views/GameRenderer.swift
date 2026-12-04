@@ -76,7 +76,7 @@ enum GameRenderer {
         // 爆炸闪光
         if core.flash > 0 {
             var flashShape = Path()
-            flashShape.addRect(rc(0, 0, board.logicalWidth, board.logicalHeight))
+            flashShape.addRect(rc(0, 0, BoardGeometry.logicalWidth, board.logicalHeight))
             let alpha = min(0.8, core.flash)
             ctx.fill(flashShape, with: .color(Color(tint: core.flashTint, alpha: alpha)))
         }
@@ -105,7 +105,7 @@ enum GameRenderer {
     private static func drawBackground(_ ctx: inout GraphicsContext, core: GameCore, board: BoardGeometry) {
         let theme = core.theme
         var backdrop = Path()
-        backdrop.addRect(rc(0, 0, board.logicalWidth, board.logicalHeight))
+        backdrop.addRect(rc(0, 0, BoardGeometry.logicalWidth, board.logicalHeight))
         ctx.fill(backdrop, with: .linearGradient(
             Gradient(colors: [Color(rgb: theme.top), Color(rgb: theme.bot)]),
             startPoint: pt(0, 0),
