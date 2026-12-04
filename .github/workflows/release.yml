@@ -1,0 +1,157 @@
+name: Release to TestFlight
+# 手动签名版:用预创建的 Apple Distribution 证书 + App Store 描述文件
+# Secrets:
+#   DISTRIBUTION_P12        distribution.p12 的 base64
+#   P12_PASSWORD            p12 密码
+#   PROFILE_MOBILEPROVISION 描述文件 .mobileprovision 的 base64
+#   ASC_KEY_ID / ASC_API_KEY_P8  上传用 API 密钥(个人密钥)
+#   ASC_ISSUER_ID           API 密钥的 issuer id
+#   DEVELOPMENT_TEAM_ID     QBU3P5SMNS
+on:
+  workflow_dispatch:
+
+jobs:
+  upload:
+    runs-on: macos-15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 选择最新 Xcode(需 26 以上)
+        run: |
+          ls /Applications | grep Xcode || true
+          LATEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "使用 $LATEST"
+          sudo xcode-select -s "$LATEST"
+          xcodebuild -version
+
+      - name: 写入上传用 API 密钥
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          mkdir -p $HOME/.appstoreconnect/private_keys
+          echo "$ASC_API_KEY_P8" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+
+      - name: 导入分发证书到临时钥匙串
+        env:
+          DISTRIBUTION_P12: ${{ secrets.DISTRIBUTION_P12 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: |
+          CERT_PATH="$RUNNER_TEMP/distribution.p12"
+          echo "$DISTRIBUTION_P12" | base64 --decode > "$CERT_PATH"
+          KC="$RUNNER_TEMP/build.keychain-db"
+          security create-keychain -p medseek-kc "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p medseek-kc "$KC"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -s -k medseek-kc "$KC"
+          security list-keychain -d user -s "$KC" login.keychain-db
+
+      - name: 安装描述文件
+        env:
+          PROFILE: ${{ secrets.PROFILE_MOBILEPROVISION }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          CP="$HOME/Library/MobileDevice/Provisioning Profiles/ThunderFighter_AppStore.mobileprovision"
+          echo "$PROFILE" | base64 --decode > "$CP"
+
+      - name: 归档(手动签名)
+        env:
+          TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM_ID }}
+        run: |
+          # 构建号用运行序号(GITHUB_RUN_NUMBER),减法放在 shell 里做,不写进 env 的
+          # 表达式(把 github.run_number 直接写成 env 值之后,GitHub 曾把整个工作流文件
+          # 判成无效;确切原因未查明,不依赖它)。GITHUB_RUN_NUMBER 是运行器自带的
+          # 环境变量。失败的 run 也占号,所以构建号可能跳号,递增即可
+          BUILD_NUM=$((GITHUB_RUN_NUMBER - 0))
+          if [ "$BUILD_NUM" -lt 1 ]; then
+            echo "::error::构建号算出 $BUILD_NUM(运行序号 $GITHUB_RUN_NUMBER - 0),小于 1,中止"
+            exit 1
+          fi
+          echo "构建号 CURRENT_PROJECT_VERSION=$BUILD_NUM(运行序号 $GITHUB_RUN_NUMBER - 0)"
+          xcodebuild archive             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            -project ThunderFighter.xcodeproj \
+            -scheme ThunderFighter \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/ThunderFighter.xcarchive \
+            DEVELOPMENT_TEAM="$TEAM_ID"
+
+      - name: 导出 IPA(手动签名)
+        env:
+          TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM_ID }}
+        run: |
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.medseek.ThunderFighter</key>
+              <string>ThunderFighter AppStore</string>
+            </dict>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath build/ThunderFighter.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -exportPath build/ipa
+          echo "=== 打包自检:实际 Info.plist ==="
+          unzip -o -q build/ipa/*.ipa -d build/ipa_x
+          plutil -p "build/ipa_x/Payload/ThunderFighter.app/Info.plist" | grep -E "Orientation|Icon|Encryption|BundleIdentifier|ShortVersion|\"CFBundleVersion\"" || true
+
+      - name: 上传 TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          # 不能只看退出码:上传被 App Store Connect 以 403 拒绝时,altool 退出码
+          # 仍是 0,本步骤照样 success、流水线打出「已上传」,实际 TestFlight 上没有
+          # 这个构建。以输出为准:必须有成功确认,且没有任何 ERROR 行
+          set +e
+          xcrun altool --upload-app \
+            -f build/ipa/*.ipa \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee altool.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ] || grep -q "ERROR:" altool.log || ! grep -q "UPLOAD SUCCEEDED" altool.log; then
+            echo "::error::上传 TestFlight 失败(退出码 $rc,或输出里没有 altool 的成功确认)。上面带 ERROR 的行是 App Store Connect 给出的原因"
+            exit 1
+          fi
+
+      - name: 存档 dSYM 与原始二进制(本地解析 .ips 崩溃用)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThunderFighter-dSYM
+          path: |
+            build/ThunderFighter.xcarchive/dSYMs/
+            build/ThunderFighter.xcarchive/Products/Applications/ThunderFighter.app/ThunderFighter
+
+      - name: 完成
+        run: |
+          echo "🎉 已上传 TestFlight!等待 5-15 分钟处理后:"
+          echo "   ASC → TestFlight → 内部测试 → 添加测试员"
+          echo "   iPhone 的 TestFlight App 中安装"
